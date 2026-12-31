@@ -8,6 +8,7 @@ import pytest
 
 from fontra.backends import getFileSystemBackend, newFileSystemBackend
 from fontra.backends.copy import copyFont
+from fontra.backends.filewatcher import Change
 from fontra.core.classes import (
     Anchor,
     Axes,
@@ -1111,6 +1112,68 @@ async def test_deleteGlyph(writableTestFont):
         assert glyphName not in glyphMap
         glyphPaths = list(writableTestFont.path.glob(f"**/{glyphName}.glif"))
         assert len(glyphPaths) == 0
+
+
+async def test_externalDeleteAndRestoreGlyph(writableTestFont):
+    async with contextlib.aclosing(writableTestFont) as font:
+        path = font.path / "characterGlyph" / "a.glif"
+        data = path.read_bytes()
+        original = await font.getGlyph("a")
+        expected = {"glyphs": {"a": None}, "glyphMap": None}
+
+        path.unlink()
+        changes = {(Change.deleted, str(path))}
+        assert await font.processExternalChanges(changes) == expected
+        assert "a" not in await font.getGlyphMap()
+        assert await font.getGlyph("a") is None
+
+        path.write_bytes(data)
+        changes = {(Change.added, str(path))}
+        assert await font.processExternalChanges(changes) == expected
+        assert (await font.getGlyphMap())["a"] == [0x61]
+        assert await font.getGlyph("a") == original
+
+
+async def test_externalAddComponent(writableTestFont):
+    async with contextlib.aclosing(writableTestFont) as font:
+        path = font.path / "deepComponent" / "new.glif"
+        path.write_bytes(b'<glyph name="new" format="2"><unicode hex="0061"/></glyph>')
+        incomplete = path.with_name("incomplete.glif")
+        incomplete.write_bytes(b"")
+        changes = {(Change.added, str(p)) for p in (path, incomplete)}
+        assert await font.processExternalChanges(changes) == {
+            "glyphs": {"new": None},
+            "glyphMap": None,
+        }
+        assert (await font.getGlyphMap())["new"] == []
+        assert await font.getGlyph("new") is not None
+
+
+@pytest.mark.parametrize("addFirst", [False, True])
+async def test_externalMoveBetweenGlyphSets(writableTestFont, addFirst):
+    async with contextlib.aclosing(writableTestFont) as font:
+        before = font.path / "characterGlyph" / "a.glif"
+        after = font.path / "deepComponent" / "a.glif"
+        assert not after.exists()
+        before.rename(after)
+        changes = [(Change.deleted, str(before)), (Change.added, str(after))]
+        if addFirst:
+            changes.reverse()
+        assert await font.processExternalChanges(changes) == {
+            "glyphs": {"a": None},
+            "glyphMap": None,
+        }
+        assert (await font.getGlyphMap())["a"] == []
+        assert font.getGlyphSetForGlyph("a") is font.deepComponentGlyphSet
+
+
+async def test_externalDeleteLayer(writableTestFont):
+    async with contextlib.aclosing(writableTestFont) as font:
+        path = font.path / "characterGlyph" / "bold" / "a.glif"
+        path.unlink()
+        changes = {(Change.deleted, str(path))}
+        assert await font.processExternalChanges(changes) == {"glyphs": {"a": None}}
+        assert (await font.getGlyphMap())["a"] == [0x61]
 
 
 async def test_deleteUnknownGlyph(writableTestFont):

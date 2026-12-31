@@ -296,26 +296,59 @@ class RCJKBackend(WritableBaseBackend):
 
     async def processExternalChanges(self, changes) -> dict | None:
         glyphNames = set()
-        for change, path in changes:
-            mTime = (
-                FILE_DELETED_TOKEN
-                if not os.path.exists(path)
-                else os.path.getmtime(path)
-            )
+        reloadPattern: dict[str, Any] = {}
+        for _, path in changes:
+            try:
+                mTime: object = os.path.getmtime(path)
+            except FileNotFoundError:
+                mTime = FILE_DELETED_TOKEN
             if self._recentlyWrittenPaths.pop(path, None) == mTime:
                 # We made this change ourselves, so it is not an external change
                 continue
-            fileName = os.path.basename(path)
-            for gs, _ in self._iterGlyphSets():
-                glyphName = gs.glifFileNames.get(fileName)
-                if glyphName is not None:
+            glifPath = pathlib.Path(path)
+            if glifPath.suffix != ".glif":
+                continue
+            for gs, hasEncoding in self._iterGlyphSets():
+                oldName = gs.glifFileNames.get(glifPath.name)
+                if glifPath.parent.parent == gs.path:
+                    layer = gs.layers.setdefault(glifPath.parent.name, {})
+                    if mTime is FILE_DELETED_TOKEN:
+                        layer.pop(glifPath.name, None)
+                    else:
+                        layer[glifPath.name] = glifPath
+                    if oldName is not None:
+                        glyphNames.add(oldName)
                     break
-            if glyphName is not None:
-                glyphNames.add(glyphName)
+                if glifPath.parent != gs.path:
+                    continue
+
+                try:
+                    name, codePoints = gs.indexGlyph(glifPath, not hasEncoding)
+                except FileNotFoundError:
+                    gs.glifFileNames.pop(glifPath.name, None)
+                    name = None
+                except ValueError as exc:
+                    # An incomplete GLIF must not hide other changes in this batch.
+                    logger.warning("Cannot index %s: %s", glifPath, exc)
+                    continue
+                else:
+                    glyphNames.add(name)
+                    if self._glyphMap.get(name) != codePoints:
+                        self._glyphMap[name] = codePoints
+                        reloadPattern["glyphMap"] = None
+
+                # A rename may already have indexed the glyph at its new path.
+                if oldName != name and gs.contents.get(oldName) == glifPath:
+                    del gs.contents[oldName]
+                    if not any(oldName in other for other, _ in self._iterGlyphSets()):
+                        self._glyphMap.pop(oldName, None)
+                    glyphNames.add(oldName)
+                    reloadPattern["glyphMap"] = None
+                break
         if glyphNames:
             self._tempGlyphCache.clear()
-            return {"glyphs": dict.fromkeys(glyphNames)}
-        return None
+            reloadPattern["glyphs"] = dict.fromkeys(glyphNames)
+        return reloadPattern or None
 
 
 class RCJKGlyphSet:
@@ -343,18 +376,18 @@ class RCJKGlyphSet:
                     self.layers[layerDir.name] = glifPaths
 
     def getGlyphMap(self, ignoreCodePoints=False):
-        glyphMap = {}
-        for path in self.path.glob("*.glif"):
-            with open(path, "rb") as f:
-                # assuming all unicodes are in the first 1024 bytes of the file
-                data = f.read(1024)
-            glyphName, codePoints = extractGlyphNameAndCodePoints(data, path.name)
-            if ignoreCodePoints:
-                codePoints = []
-            glyphMap[glyphName] = codePoints
-            self.contents[glyphName] = path
-            self.glifFileNames[path.name] = glyphName
-        return glyphMap
+        return dict(
+            self.indexGlyph(path, ignoreCodePoints) for path in self.path.glob("*.glif")
+        )
+
+    def indexGlyph(self, path, ignoreCodePoints):
+        with open(path, "rb") as f:
+            # assuming all unicodes are in the first 1024 bytes of the file
+            data = f.read(1024)
+        glyphName, codePoints = extractGlyphNameAndCodePoints(data, path.name)
+        self.contents[glyphName] = path
+        self.glifFileNames[path.name] = glyphName
+        return glyphName, [] if ignoreCodePoints else codePoints
 
     def __contains__(self, glyphName):
         return glyphName in self.contents
